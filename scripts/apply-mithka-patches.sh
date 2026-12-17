@@ -58,7 +58,7 @@ done < "$SERIES"
 # series in a temporary index to recognize that state without modifying the
 # source files or the checkout's real index.
 series_already_applied() (
-  patch_check_index="$(mktemp)"
+  patch_check_index="$(mktemp "${TMPDIR:-/tmp}/mithka-index.XXXXXXXX")" || exit 1
   trap 'rm -f "$patch_check_index" "$patch_check_index.lock"' EXIT
   GIT_INDEX_FILE="$patch_check_index" git -C "$TD_SOURCE" read-tree HEAD || exit 1
   touched_files=()

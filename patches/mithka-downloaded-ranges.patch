@@ -13,15 +13,16 @@ index c2ab829dc..d8cb17d3d 100644
  //@description Represents a remote file
  //@id Remote file identifier; may be empty. Can be used by the current user across application restarts or even from other devices.
 diff --git a/td/telegram/InlineQueriesManager.cpp b/td/telegram/InlineQueriesManager.cpp
-index 61ecc7086..7855ad575 100644
+index 61ecc7086..7d6d478bf 100644
 --- a/td/telegram/InlineQueriesManager.cpp
 +++ b/td/telegram/InlineQueriesManager.cpp
-@@ -1425,7 +1425,7 @@ template <>
+@@ -1425,7 +1425,8 @@ template <>
  td_api::object_ptr<td_api::localFile> copy(const td_api::localFile &obj) {
    return td_api::make_object<td_api::localFile>(
        obj.path_, obj.can_be_downloaded_, obj.can_be_deleted_, obj.is_downloading_active_, obj.is_downloading_completed_,
 -      obj.download_offset_, obj.downloaded_prefix_size_, obj.downloaded_size_);
-+      obj.download_offset_, obj.downloaded_prefix_size_, obj.downloaded_size_, obj.mithka_downloaded_ranges_);
++      obj.download_offset_, obj.downloaded_prefix_size_, obj.downloaded_size_,
++      vector<int64>(obj.mithka_downloaded_ranges_));
  }
  template <>
  td_api::object_ptr<td_api::remoteFile> copy(const td_api::remoteFile &obj) {
