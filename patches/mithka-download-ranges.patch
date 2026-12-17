@@ -145,7 +145,7 @@ index 89a46ce57..167b76f83 100644
    struct Node {
      QueryId query_id_;
 diff --git a/td/telegram/files/FileDownloader.cpp b/td/telegram/files/FileDownloader.cpp
-index 8ca931bff..778ba9290 100644
+index 8ca931bff..452b78d76 100644
 --- a/td/telegram/files/FileDownloader.cpp
 +++ b/td/telegram/files/FileDownloader.cpp
 @@ -34,7 +34,8 @@ namespace td {
@@ -210,6 +210,18 @@ index 8ca931bff..778ba9290 100644
    if (ordered_flag_) {
      ordered_parts_ = OrderedEventsProcessor<std::pair<Part, NetQueryPtr>>(parts_manager_.get_ready_prefix_count());
    }
+@@ -611,7 +630,10 @@ Status FileDownloader::do_loop() {
+   }
+ 
+   while (true) {
+-    const auto max_pending_parts = get_mithka_download_parallelism();
++    auto max_pending_parts = get_mithka_download_parallelism();
++    if (parts_manager_.is_streaming_ranges_mode() && !G()->get_option_boolean("is_premium") && max_pending_parts > 4) {
++      max_pending_parts = 4;
++    }
+     if (max_pending_parts > 0 && part_map_.size() >= static_cast<size_t>(max_pending_parts)) {
+       break;
+     }
 diff --git a/td/telegram/files/FileDownloader.h b/td/telegram/files/FileDownloader.h
 index 0f0a48cf1..1a4a0cc70 100644
 --- a/td/telegram/files/FileDownloader.h
@@ -458,7 +470,7 @@ index 74480d06a..dc9e363fc 100644
    std::shared_ptr<DownloadCallback> extract_download_callback(FileId file_id, int64 internal_download_id);
  
 diff --git a/td/telegram/files/PartsManager.cpp b/td/telegram/files/PartsManager.cpp
-index bd7ab8229..ca44e16c2 100644
+index bd7ab8229..89c2e93af 100644
 --- a/td/telegram/files/PartsManager.cpp
 +++ b/td/telegram/files/PartsManager.cpp
 @@ -32,6 +32,9 @@ Status PartsManager::init_known_prefix(int64 known_prefix, size_t part_size, con
@@ -471,7 +483,7 @@ index bd7ab8229..ca44e16c2 100644
    auto finish = [&] {
      set_streaming_limit(limit);
      update_first_not_ready_part();
-@@ -65,7 +68,65 @@ int32 PartsManager::set_streaming_offset(int64 offset, int64 limit) {
+@@ -65,7 +68,70 @@ int32 PartsManager::set_streaming_offset(int64 offset, int64 limit) {
    return finish();
  }
  
@@ -522,9 +534,14 @@ index bd7ab8229..ca44e16c2 100644
 +  }
 +  sort(part_ranges.begin(), part_ranges.end());
 +  for (const auto &range : part_ranges) {
-+    if (!streaming_ranges_.empty() && range.first <= streaming_ranges_.back().end_part_id) {
-+      streaming_ranges_.back().end_part_id = max(streaming_ranges_.back().end_part_id, range.second);
-+    } else {
++    // Keep overlapping ranges separate: two tracks can each request a suffix
++    // from their own offset, and round-robin scheduling must start both at
++    // their own first missing part instead of collapsing them into one cursor.
++    const auto duplicate = any_of(streaming_ranges_.begin(), streaming_ranges_.end(),
++                                 [&](const StreamingRange &existing) {
++                                   return existing.first_part_id == range.first && existing.end_part_id == range.second;
++                                 });
++    if (!duplicate) {
 +      streaming_ranges_.push_back(StreamingRange{range.first, range.second, range.first});
 +    }
 +  }
@@ -537,7 +554,7 @@ index bd7ab8229..ca44e16c2 100644
    streaming_limit_ = limit;
    streaming_ready_size_ = 0;
    if (streaming_limit_ == 0) {
-@@ -150,7 +211,7 @@ bool PartsManager::unchecked_ready() {
+@@ -150,7 +216,7 @@ bool PartsManager::unchecked_ready() {
  }
  
  bool PartsManager::may_finish() {
@@ -546,7 +563,7 @@ index bd7ab8229..ca44e16c2 100644
      return true;
    }
    return ready();
-@@ -164,7 +225,7 @@ Status PartsManager::finish() {
+@@ -164,7 +230,7 @@ Status PartsManager::finish() {
    if (ready()) {
      return Status::OK();
    }
@@ -555,7 +572,7 @@ index bd7ab8229..ca44e16c2 100644
      return Status::Error("FILE_DOWNLOAD_LIMIT");
    }
    return Status::Error("File transferring not finished");
-@@ -242,6 +303,14 @@ string PartsManager::get_bitmask() {
+@@ -242,6 +308,14 @@ string PartsManager::get_bitmask() {
  
  bool PartsManager::is_part_in_streaming_limit(int part_id) const {
    CHECK(part_id < part_count_);
@@ -570,7 +587,7 @@ index bd7ab8229..ca44e16c2 100644
    auto offset_begin = static_cast<int64>(part_id) * static_cast<int64>(get_part_size());
    auto offset_end = offset_begin + static_cast<int64>(get_part(part_id).size);
  
-@@ -266,7 +335,7 @@ bool PartsManager::is_part_in_streaming_limit(int part_id) const {
+@@ -266,7 +340,7 @@ bool PartsManager::is_part_in_streaming_limit(int part_id) const {
  }
  
  bool PartsManager::is_streaming_limit_reached() {
@@ -579,7 +596,7 @@ index bd7ab8229..ca44e16c2 100644
      return false;
    }
    update_first_not_ready_part();
-@@ -287,6 +356,27 @@ bool PartsManager::is_streaming_limit_reached() {
+@@ -287,6 +361,27 @@ bool PartsManager::is_streaming_limit_reached() {
  
  Result<Part> PartsManager::start_part() {
    update_first_empty_part();
@@ -607,7 +624,7 @@ index bd7ab8229..ca44e16c2 100644
    auto part_id = first_streaming_empty_part_;
    if (known_prefix_flag_ && part_id >= static_cast<int>(known_prefix_size_ / part_size_)) {
      return Status::Error(-1, "Wait for prefix to be known");
-@@ -366,7 +456,7 @@ Status PartsManager::on_part_ok(int part_id, size_t part_size, size_t actual_siz
+@@ -366,7 +461,7 @@ Status PartsManager::on_part_ok(int part_id, size_t part_size, size_t actual_siz
      bitmask_.set(part_id);
    }
    ready_size_ += narrow_cast<int64>(actual_size);
@@ -616,7 +633,7 @@ index bd7ab8229..ca44e16c2 100644
      streaming_ready_size_ += narrow_cast<int64>(actual_size);
    }
  
-@@ -417,6 +507,14 @@ void PartsManager::on_part_failed(int32 part_id) {
+@@ -417,6 +512,14 @@ void PartsManager::on_part_failed(int32 part_id) {
    if (part_id < first_empty_part_) {
      first_empty_part_ = part_id;
    }
@@ -631,7 +648,7 @@ index bd7ab8229..ca44e16c2 100644
    if (streaming_offset_ == 0) {
      first_streaming_empty_part_ = part_id;
      return;
-@@ -437,6 +535,17 @@ int64 PartsManager::get_size_or_zero() const {
+@@ -437,6 +540,17 @@ int64 PartsManager::get_size_or_zero() const {
  }
  
  int64 PartsManager::get_estimated_extra() const {
@@ -649,7 +666,7 @@ index bd7ab8229..ca44e16c2 100644
    auto total_estimated_extra = get_expected_size() - get_ready_size();
    if (streaming_limit_ != 0) {
      int64 part_size = get_part_size();
-@@ -504,6 +613,9 @@ Status PartsManager::init_common(const std::vector<int> &ready_parts) {
+@@ -504,6 +618,9 @@ Status PartsManager::init_common(const std::vector<int> &ready_parts) {
    pending_count_ = 0;
    first_empty_part_ = 0;
    first_not_ready_part_ = 0;
