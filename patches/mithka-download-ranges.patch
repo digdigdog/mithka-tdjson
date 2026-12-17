@@ -1,0 +1,753 @@
+diff --git a/td/generate/scheme/td_api.tl b/td/generate/scheme/td_api.tl
+index fa093f724..08c54218d 100644
+--- a/td/generate/scheme/td_api.tl
++++ b/td/generate/scheme/td_api.tl
+@@ -11301,6 +11301,11 @@ seconds seconds:double = Seconds;
+ //@description Contains size of downloaded prefix of a file @size The prefix size, in bytes
+ fileDownloadedPrefixSize size:int53 = FileDownloadedPrefixSize;
+ 
++//@description A range of bytes of a file that must be downloaded
++//@offset Offset of the range start in bytes
++//@limit Number of bytes to download in the range; 0 for the rest of the file
++fileDownloadRange offset:int53 limit:int53 = FileDownloadRange;
++
+ //@description Contains a number of Telegram Stars @star_count Number of Telegram Stars
+ starCount star_count:int53 = StarCount;
+ 
+@@ -15785,6 +15790,12 @@ getDisallowedChatEmojiStatuses = EmojiStatusCustomEmojis;
+ //-with different offset/limit parameters was sent; pass false to return the file state immediately, just after the download has been started
+ downloadFile file_id:int32 priority:int32 offset:int53 limit:int53 synchronous:Bool = File;
+ 
++//@description Sets the byte ranges of a file to download concurrently. Replaces the previous ranges without cancelling parts that are still inside another range. The download stays active after all ranges are downloaded until the file is complete or the download is cancelled
++//@file_id Identifier of the file to download
++//@priority Priority of the download (1-32)
++//@ranges Non-empty list of byte ranges to download
++downloadFileRanges file_id:int32 priority:int32 ranges:vector<FileDownloadRange> = File;
++
+ //@description Returns the size of the downloaded prefix of a file from a given offset, in bytes
+ //@file_id Identifier of the file
+ //@offset Offset from which the downloaded prefix size needs to be calculated
+diff --git a/td/telegram/Requests.cpp b/td/telegram/Requests.cpp
+index be5260ecc..3b6985fab 100644
+--- a/td/telegram/Requests.cpp
++++ b/td/telegram/Requests.cpp
+@@ -6686,6 +6686,20 @@ void Requests::on_request(uint64 id, const td_api::downloadFile &request) {
+                                     request.synchronous_, std::move(promise));
+ }
+ 
++void Requests::on_request(uint64 id, const td_api::downloadFileRanges &request) {
++  CREATE_REQUEST_PROMISE();
++  vector<std::pair<int64, int64>> ranges;
++  ranges.reserve(request.ranges_.size());
++  for (const auto &range : request.ranges_) {
++    if (range == nullptr) {
++      return send_error_raw(id, 400, "File download range must be non-null");
++    }
++    ranges.emplace_back(range->offset_, range->limit_);
++  }
++  td_->file_manager_->download_file_ranges(FileId(request.file_id_, 0), request.priority_, std::move(ranges),
++                                           std::move(promise));
++}
++
+ void Requests::on_request(uint64 id, const td_api::getFileDownloadedPrefixSize &request) {
+   if (request.offset_ < 0) {
+     return send_error_raw(id, 400, "Parameter offset must be non-negative");
+diff --git a/td/telegram/Requests.h b/td/telegram/Requests.h
+index f2f35908d..8b0b2d249 100644
+--- a/td/telegram/Requests.h
++++ b/td/telegram/Requests.h
+@@ -1320,6 +1320,8 @@ class Requests {
+ 
+   void on_request(uint64 id, const td_api::downloadFile &request);
+ 
++  void on_request(uint64 id, const td_api::downloadFileRanges &request);
++
+   void on_request(uint64 id, const td_api::getFileDownloadedPrefixSize &request);
+ 
+   void on_request(uint64 id, const td_api::cancelDownloadFile &request);
+diff --git a/td/telegram/files/FileDownloadManager.cpp b/td/telegram/files/FileDownloadManager.cpp
+index 7e1145812..9044c490d 100644
+--- a/td/telegram/files/FileDownloadManager.cpp
++++ b/td/telegram/files/FileDownloadManager.cpp
+@@ -47,7 +47,8 @@ ActorOwn<ResourceManager> &FileDownloadManager::get_download_resource_manager(bo
+ void FileDownloadManager::download(QueryId query_id, const FullRemoteFileLocation &remote_location,
+                                    const LocalFileLocation &local, int64 size, string name,
+                                    const FileEncryptionKey &encryption_key, bool need_search_file, int64 offset,
+-                                   int64 limit, int8 priority) {
++                                   int64 limit, int8 priority, const vector<std::pair<int64, int64>> &initial_ranges,
++                                   bool initial_ranges_mode) {
+   if (stop_flag_) {
+     return;
+   }
+@@ -59,7 +60,8 @@ void FileDownloadManager::download(QueryId query_id, const FullRemoteFileLocatio
+   bool is_small = size < 20 * 1024;
+   node->downloader_ =
+       create_actor<FileDownloader>("Downloader", remote_location, local, size, std::move(name), encryption_key,
+-                                   is_small, need_search_file, offset, limit, std::move(callback));
++                                   is_small, need_search_file, offset, limit, std::move(callback), initial_ranges,
++                                   initial_ranges_mode);
+   DcId dc_id = remote_location.is_web() ? G()->get_webfile_dc_id() : remote_location.get_dc_id();
+   auto &resource_manager = get_download_resource_manager(is_small, dc_id);
+   send_closure(resource_manager, &ResourceManager::register_worker,
+@@ -124,6 +126,21 @@ void FileDownloadManager::update_downloaded_part(QueryId query_id, int64 offset,
+   send_closure(node->downloader_, &FileDownloader::update_downloaded_part, offset, limit, max_download_resource_limit_);
+ }
+ 
++void FileDownloadManager::update_downloaded_ranges(QueryId query_id, const vector<std::pair<int64, int64>> &ranges) {
++  if (stop_flag_) {
++    return;
++  }
++  auto it = query_id_to_node_id_.find(query_id);
++  if (it == query_id_to_node_id_.end()) {
++    return;
++  }
++  auto node = nodes_container_.get(it->second);
++  if (node == nullptr || node->downloader_.empty()) {
++    return;
++  }
++  send_closure(node->downloader_, &FileDownloader::update_downloaded_ranges, ranges);
++}
++
+ void FileDownloadManager::hangup() {
+   nodes_container_.for_each([](auto query_id, auto &node) {
+     node.downloader_.reset();
+diff --git a/td/telegram/files/FileDownloadManager.h b/td/telegram/files/FileDownloadManager.h
+index 89a46ce57..167b76f83 100644
+--- a/td/telegram/files/FileDownloadManager.h
++++ b/td/telegram/files/FileDownloadManager.h
+@@ -23,6 +23,8 @@
+ 
+ #include <map>
+ 
++#include <utility>
++
+ namespace td {
+ 
+ class FileDownloadManager final : public Actor {
+@@ -42,7 +44,9 @@ class FileDownloadManager final : public Actor {
+ 
+   void download(QueryId query_id, const FullRemoteFileLocation &remote_location, const LocalFileLocation &local,
+                 int64 size, string name, const FileEncryptionKey &encryption_key, bool need_search_file, int64 offset,
+-                int64 limit, int8 priority);
++                int64 limit, int8 priority,
++                const vector<std::pair<int64, int64>> &initial_ranges = vector<std::pair<int64, int64>>(),
++                bool initial_ranges_mode = false);
+ 
+   void update_priority(QueryId query_id, int8 priority);
+ 
+@@ -52,6 +56,8 @@ class FileDownloadManager final : public Actor {
+ 
+   void update_downloaded_part(QueryId query_id, int64 offset, int64 limit);
+ 
++  void update_downloaded_ranges(QueryId query_id, const vector<std::pair<int64, int64>> &ranges);
++
+  private:
+   struct Node {
+     QueryId query_id_;
+diff --git a/td/telegram/files/FileDownloader.cpp b/td/telegram/files/FileDownloader.cpp
+index 8ca931bff..778ba9290 100644
+--- a/td/telegram/files/FileDownloader.cpp
++++ b/td/telegram/files/FileDownloader.cpp
+@@ -34,7 +34,8 @@ namespace td {
+ 
+ FileDownloader::FileDownloader(const FullRemoteFileLocation &remote, const LocalFileLocation &local, int64 size,
+                                string name, const FileEncryptionKey &encryption_key, bool is_small,
+-                               bool need_search_file, int64 offset, int64 limit, unique_ptr<Callback> callback)
++                               bool need_search_file, int64 offset, int64 limit, unique_ptr<Callback> callback,
++                               vector<std::pair<int64, int64>> initial_ranges, bool initial_ranges_mode)
+     : remote_(remote)
+     , local_(local)
+     , size_(size)
+@@ -45,7 +46,9 @@ FileDownloader::FileDownloader(const FullRemoteFileLocation &remote, const Local
+     , need_search_file_(need_search_file)
+     , ordered_flag_(encryption_key_.is_secret())
+     , offset_(offset)
+-    , limit_(limit) {
++    , limit_(limit)
++    , initial_ranges_(std::move(initial_ranges))
++    , initial_ranges_mode_(initial_ranges_mode) {
+   if (!encryption_key.empty()) {
+     CHECK(offset_ == 0);
+   }
+@@ -459,7 +462,7 @@ void FileDownloader::hangup_shared() {
+ }
+ 
+ void FileDownloader::update_downloaded_part(int64 offset, int64 limit, int64 max_resource_limit) {
+-  if (parts_manager_.get_streaming_offset() != offset) {
++  if (parts_manager_.get_streaming_offset() != offset || parts_manager_.is_streaming_ranges_mode()) {
+     auto begin_part_id = parts_manager_.set_streaming_offset(offset, limit);
+     auto new_end_part_id = limit <= 0 ? parts_manager_.get_part_count()
+                                       : narrow_cast<int32>((offset + limit - 1) / parts_manager_.get_part_size()) + 1;
+@@ -481,6 +484,18 @@ void FileDownloader::update_downloaded_part(int64 offset, int64 limit, int64 max
+   loop();
+ }
+ 
++void FileDownloader::update_downloaded_ranges(const vector<std::pair<int64, int64>> &ranges) {
++  parts_manager_.set_streaming_ranges(ranges);
++  for (auto &it : part_map_) {
++    if (!parts_manager_.is_part_in_streaming_limit(it.second.first.id)) {
++      VLOG(file_loader) << "Cancel part " << it.second.first.id;
++      it.second.second.reset();
++    }
++  }
++  update_estimated_limit();
++  loop();
++}
++
+ void FileDownloader::start_up() {
+   if (local_.type() == LocalFileLocation::Type::Full) {
+     return on_error(Status::Error("File is already downloaded"));
+@@ -544,7 +559,11 @@ void FileDownloader::start_up() {
+   if (only_check_) {
+     parts_manager_.set_checked_prefix_size(0);
+   }
+-  parts_manager_.set_streaming_offset(offset_, limit_);
++  if (initial_ranges_mode_) {
++    parts_manager_.set_streaming_ranges(initial_ranges_);
++  } else {
++    parts_manager_.set_streaming_offset(offset_, limit_);
++  }
+   if (ordered_flag_) {
+     ordered_parts_ = OrderedEventsProcessor<std::pair<Part, NetQueryPtr>>(parts_manager_.get_ready_prefix_count());
+   }
+diff --git a/td/telegram/files/FileDownloader.h b/td/telegram/files/FileDownloader.h
+index 0f0a48cf1..1a4a0cc70 100644
+--- a/td/telegram/files/FileDownloader.h
++++ b/td/telegram/files/FileDownloader.h
+@@ -46,9 +46,12 @@ class FileDownloader final : public FileLoaderActor {
+ 
+   FileDownloader(const FullRemoteFileLocation &remote, const LocalFileLocation &local, int64 size, string name,
+                  const FileEncryptionKey &encryption_key, bool is_small, bool need_search_file, int64 offset,
+-                 int64 limit, unique_ptr<Callback> callback);
++                 int64 limit, unique_ptr<Callback> callback,
++                 vector<std::pair<int64, int64>> initial_ranges = vector<std::pair<int64, int64>>(),
++                 bool initial_ranges_mode = false);
+ 
+   void update_downloaded_part(int64 offset, int64 limit, int64 max_resource_limit);
++  void update_downloaded_ranges(const vector<std::pair<int64, int64>> &ranges);
+ 
+   // Should just implement all parent pure virtual methods.
+   // Must not call any of them...
+@@ -73,6 +76,8 @@ class FileDownloader final : public FileLoaderActor {
+   bool keep_fd_ = false;
+   int64 offset_ = 0;
+   int64 limit_ = 0;
++  vector<std::pair<int64, int64>> initial_ranges_;
++  bool initial_ranges_mode_{false};
+ 
+   bool use_cdn_ = false;
+   DcId cdn_dc_id_;
+diff --git a/td/telegram/files/FileManager.cpp b/td/telegram/files/FileManager.cpp
+index 0d108a7b1..376c48867 100644
+--- a/td/telegram/files/FileManager.cpp
++++ b/td/telegram/files/FileManager.cpp
+@@ -3000,6 +3000,31 @@ void FileManager::download_file(FileId file_id, int32 priority, int64 offset, in
+   }
+ }
+ 
++void FileManager::download_file_ranges(FileId file_id, int32 priority, vector<std::pair<int64, int64>> ranges,
++                                       Promise<td_api::object_ptr<td_api::file>> &&promise) {
++  TRY_STATUS_PROMISE(promise, check_priority(priority));
++  for (const auto &range : ranges) {
++    if (range.first < 0) {
++      return promise.set_error(400, "File download range offset must be non-negative");
++    }
++    if (range.second < 0) {
++      return promise.set_error(400, "File download range limit must be non-negative");
++    }
++  }
++  auto file_view = get_file_view(file_id);
++  if (file_view.empty()) {
++    return promise.set_error(400, "File not found");
++  }
++
++  auto info_it = pending_user_file_downloads_.find(file_id);
++  if (info_it != pending_user_file_downloads_.end()) {
++    auto promises = std::move(info_it->second.promises_);
++    pending_user_file_downloads_.erase(info_it);
++    fail_promises(promises, Status::Error(200, "Canceled by another download request"));
++  }
++  download_with_ranges(file_id, 0, user_download_file_callback_, priority, 0, 0, std::move(promise), ranges, true);
++}
++
+ void FileManager::on_user_file_download_finished(FileId file_id) {
+   auto it = pending_user_file_downloads_.find(file_id);
+   if (it == pending_user_file_downloads_.end()) {
+@@ -3033,6 +3058,14 @@ void FileManager::on_user_file_download_finished(FileId file_id) {
+ void FileManager::download(FileId file_id, int64 internal_download_id, std::shared_ptr<DownloadCallback> callback,
+                            int32 new_priority, int64 offset, int64 limit,
+                            Promise<td_api::object_ptr<td_api::file>> promise) {
++  download_with_ranges(file_id, internal_download_id, std::move(callback), new_priority, offset, limit,
++                       std::move(promise), vector<std::pair<int64, int64>>(), false);
++}
++
++void FileManager::download_with_ranges(FileId file_id, int64 internal_download_id,
++                                       std::shared_ptr<DownloadCallback> callback, int32 new_priority, int64 offset,
++                                       int64 limit, Promise<td_api::object_ptr<td_api::file>> promise,
++                                       const vector<std::pair<int64, int64>> &ranges, bool ranges_mode) {
+   TRY_STATUS_PROMISE(promise, G()->close_status());
+   CHECK(callback != nullptr);
+   CHECK(new_priority > 0);
+@@ -3049,7 +3082,7 @@ void FileManager::download(FileId file_id, int64 internal_download_id, std::shar
+   }
+   if (node->local_.type() == LocalFileLocation::Type::Empty) {
+     return download_impl(file_id, internal_download_id, std::move(callback), new_priority, offset, limit, Status::OK(),
+-                         0, std::move(promise));
++                         0, std::move(promise), ranges, ranges_mode);
+   }
+ 
+   uint64 download_generation = 0;
+@@ -3061,20 +3094,23 @@ void FileManager::download(FileId file_id, int64 internal_download_id, std::shar
+   LOG(INFO) << "Asynchronously check location of file " << file_id << " before downloading";
+   auto check_promise = PromiseCreator::lambda(
+       [actor_id = actor_id(this), file_id, internal_download_id, callback = std::move(callback), new_priority, offset,
+-       limit, download_generation, promise = std::move(promise)](Result<Unit> result) mutable {
++       limit, download_generation, promise = std::move(promise),
++       ranges, ranges_mode](Result<Unit> result) mutable {
+         Status check_status;
+         if (result.is_error()) {
+           check_status = result.move_as_error();
+         }
+         send_closure(actor_id, &FileManager::download_impl, file_id, internal_download_id, std::move(callback),
+-                     new_priority, offset, limit, std::move(check_status), download_generation, std::move(promise));
++                     new_priority, offset, limit, std::move(check_status), download_generation, std::move(promise),
++                     std::move(ranges), ranges_mode);
+       });
+   check_local_location_async(node, true, std::move(check_promise));
+ }
+ 
+ void FileManager::download_impl(FileId file_id, int64 internal_download_id, std::shared_ptr<DownloadCallback> callback,
+                                 int32 new_priority, int64 offset, int64 limit, Status check_status,
+-                                uint64 download_generation, Promise<td_api::object_ptr<td_api::file>> promise) {
++                                uint64 download_generation, Promise<td_api::object_ptr<td_api::file>> promise,
++                                vector<std::pair<int64, int64>> ranges, bool ranges_mode) {
+   TRY_STATUS_PROMISE(promise, G()->close_status());
+ 
+   if (download_generation != 0) {
+@@ -3120,11 +3156,26 @@ void FileManager::download_impl(FileId file_id, int64 internal_download_id, std:
+     download_info.download_callback_ = std::move(callback);
+     download_info.download_callback_->on_progress(file_id);
+   } else {
+-    node->set_download_offset(offset);
+-    node->set_download_limit(limit);
+-    requests.user_offset_ = offset;
+-    requests.user_limit_ = limit;
+     requests.user_download_priority_ = narrow_cast<int8>(new_priority);
++    if (ranges_mode) {
++      requests.user_ranges_mode_ = true;
++      requests.user_ranges_ = std::move(ranges);
++      requests.user_offset_ = 0;
++      requests.user_limit_ = 0;
++      node->set_download_offset(0);
++      node->set_download_limit(0);
++      node->is_download_offset_dirty_ = false;
++      node->is_download_limit_dirty_ = false;
++    } else {
++      requests.user_ranges_mode_ = false;
++      requests.user_ranges_.clear();
++      node->set_download_offset(offset);
++      node->set_download_limit(limit);
++      node->is_download_offset_dirty_ = true;
++      node->is_download_limit_dirty_ = true;
++      requests.user_offset_ = offset;
++      requests.user_limit_ = limit;
++    }
+   }
+ 
+   run_generate(node);
+@@ -3156,6 +3207,8 @@ std::shared_ptr<FileManager::DownloadCallback> FileManager::extract_download_cal
+     it->second.user_download_priority_ = 0;
+     it->second.user_offset_ = 0;
+     it->second.user_limit_ = 0;
++    it->second.user_ranges_mode_ = false;
++    it->second.user_ranges_.clear();
+   }
+   if (it->second.user_download_priority_ == 0 && it->second.internal_downloads_.empty()) {
+     file_download_requests_.erase(it);
+@@ -3222,12 +3275,18 @@ void FileManager::cancel_download(FileId file_id, int64 internal_download_id, bo
+ void FileManager::run_download(FileNodePtr node, bool force_update_priority) {
+   int8 priority = 0;
+   bool ignore_download_limit = false;
++  bool use_ranges = false;
++  vector<std::pair<int64, int64>> ranges;
+   for (auto file_id : node->file_ids_) {
+     auto it = file_download_requests_.find(file_id);
+     if (it != file_download_requests_.end()) {
+       if (it->second.user_download_priority_ > priority) {
+         priority = it->second.user_download_priority_;
+       }
++      if (it->second.user_ranges_mode_) {
++        use_ranges = true;
++        ranges.insert(ranges.end(), it->second.user_ranges_.begin(), it->second.user_ranges_.end());
++      }
+       for (auto &download_info : it->second.internal_downloads_) {
+         if (download_info.second.download_priority_ > priority) {
+           priority = download_info.second.download_priority_;
+@@ -3236,7 +3295,6 @@ void FileManager::run_download(FileNodePtr node, bool force_update_priority) {
+       }
+     }
+   }
+-
+   auto old_priority = node->download_priority_;
+ 
+   if (priority == 0) {
+@@ -3275,7 +3333,12 @@ void FileManager::run_download(FileNodePtr node, bool force_update_priority) {
+     if (force_update_priority || priority != old_priority) {
+       send_closure(file_download_manager_, &FileDownloadManager::update_priority, node->download_id_, priority);
+     }
+-    if (need_update_limit || need_update_offset) {
++    if (use_ranges) {
++      node->is_download_offset_dirty_ = false;
++      node->is_download_limit_dirty_ = false;
++      send_closure(file_download_manager_, &FileDownloadManager::update_downloaded_ranges, node->download_id_,
++                   std::move(ranges));
++    } else if (need_update_limit || need_update_offset) {
+       auto download_offset = node->download_offset_;
+       auto download_limit = node->get_download_limit();
+       if (file_view.is_encrypted_any()) {
+@@ -3357,7 +3420,8 @@ void FileManager::run_download(FileNodePtr node, bool force_update_priority) {
+   }
+   send_closure(file_download_manager_, &FileDownloadManager::download, query_id, node->remote_.full.value(),
+                node->local_, node->size_, node->suggested_path(), node->encryption_key_, node->can_search_locally_,
+-               download_offset, download_limit, priority);
++               download_offset, download_limit, priority,
++               use_ranges ? std::move(ranges) : vector<std::pair<int64, int64>>(), use_ranges);
+ }
+ 
+ class FileManager::ForceUploadActor final : public Actor {
+diff --git a/td/telegram/files/FileManager.h b/td/telegram/files/FileManager.h
+index 74480d06a..dc9e363fc 100644
+--- a/td/telegram/files/FileManager.h
++++ b/td/telegram/files/FileManager.h
+@@ -522,10 +522,18 @@ class FileManager final : public Actor {
+   void download_file(FileId file_id, int32 priority, int64 offset, int64 limit, bool synchronous,
+                      Promise<td_api::object_ptr<td_api::file>> &&promise);
+ 
++  void download_file_ranges(FileId file_id, int32 priority, vector<std::pair<int64, int64>> ranges,
++                            Promise<td_api::object_ptr<td_api::file>> &&promise);
++
+   void download(FileId file_id, int64 internal_download_id, std::shared_ptr<DownloadCallback> callback,
+                 int32 new_priority, int64 offset, int64 limit,
+                 Promise<td_api::object_ptr<td_api::file>> promise = Promise<td_api::object_ptr<td_api::file>>());
+ 
++  void download_with_ranges(FileId file_id, int64 internal_download_id, std::shared_ptr<DownloadCallback> callback,
++                            int32 new_priority, int64 offset, int64 limit,
++                            Promise<td_api::object_ptr<td_api::file>> promise,
++                            const vector<std::pair<int64, int64>> &ranges, bool ranges_mode);
++
+   void cancel_download(FileId file_id, int64 internal_download_id, bool only_if_pending);
+ 
+   static int64 get_internal_upload_id();
+@@ -850,6 +858,8 @@ class FileManager final : public Actor {
+     int8 user_download_priority_ = 0;
+     int64 user_offset_ = 0;
+     int64 user_limit_ = 0;
++    bool user_ranges_mode_ = false;
++    vector<std::pair<int64, int64>> user_ranges_;
+     FlatHashMap<int64, FileDownloadInfo> internal_downloads_;
+   };
+   FlatHashMap<FileId, FileDownloadRequests, FileIdHash> file_download_requests_;
+@@ -925,7 +935,8 @@ class FileManager final : public Actor {
+ 
+   void download_impl(FileId file_id, int64 internal_download_id, std::shared_ptr<DownloadCallback> callback,
+                      int32 new_priority, int64 offset, int64 limit, Status check_status, uint64 download_generation,
+-                     Promise<td_api::object_ptr<td_api::file>> promise);
++                     Promise<td_api::object_ptr<td_api::file>> promise, vector<std::pair<int64, int64>> ranges,
++                     bool ranges_mode);
+ 
+   std::shared_ptr<DownloadCallback> extract_download_callback(FileId file_id, int64 internal_download_id);
+ 
+diff --git a/td/telegram/files/PartsManager.cpp b/td/telegram/files/PartsManager.cpp
+index bd7ab8229..ca44e16c2 100644
+--- a/td/telegram/files/PartsManager.cpp
++++ b/td/telegram/files/PartsManager.cpp
+@@ -32,6 +32,9 @@ Status PartsManager::init_known_prefix(int64 known_prefix, size_t part_size, con
+ }
+ 
+ int32 PartsManager::set_streaming_offset(int64 offset, int64 limit) {
++  streaming_ranges_mode_ = false;
++  streaming_ranges_.clear();
++  streaming_ranges_next_ = 0;
+   auto finish = [&] {
+     set_streaming_limit(limit);
+     update_first_not_ready_part();
+@@ -65,7 +68,65 @@ int32 PartsManager::set_streaming_offset(int64 offset, int64 limit) {
+   return finish();
+ }
+ 
++void PartsManager::set_streaming_ranges(const vector<std::pair<int64, int64>> &ranges) {
++  streaming_ranges_mode_ = true;
++  streaming_offset_ = 0;
++  streaming_limit_ = 0;
++  streaming_ready_size_ = 0;
++  streaming_ranges_.clear();
++  streaming_ranges_next_ = 0;
++  if (part_size_ == 0) {
++    return;
++  }
++  vector<std::pair<int, int>> part_ranges;
++  const bool known_size = !unknown_size_flag_;
++  const auto total_size = known_size ? get_size() : 0;
++  for (const auto &range : ranges) {
++    if (range.first < 0) {
++      continue;
++    }
++    int64 end = 0;
++    if (range.second > 0) {
++      end = range.first + range.second;
++    } else if (known_size) {
++      end = total_size;
++    } else {
++      continue;
++    }
++    if (known_size) {
++      if (range.first >= total_size) {
++        continue;
++      }
++      end = min(end, total_size);
++    }
++    if (end <= range.first) {
++      continue;
++    }
++    auto first_part_id = narrow_cast<int>(range.first / static_cast<int64>(part_size_));
++    auto end_part_id = narrow_cast<int>((end + static_cast<int64>(part_size_) - 1) /
++                                        static_cast<int64>(part_size_));
++    if (known_size) {
++      first_part_id = max(0, min(first_part_id, part_count_));
++      end_part_id = max(first_part_id, min(end_part_id, part_count_));
++    }
++    if (end_part_id > first_part_id) {
++      part_ranges.emplace_back(first_part_id, end_part_id);
++    }
++  }
++  sort(part_ranges.begin(), part_ranges.end());
++  for (const auto &range : part_ranges) {
++    if (!streaming_ranges_.empty() && range.first <= streaming_ranges_.back().end_part_id) {
++      streaming_ranges_.back().end_part_id = max(streaming_ranges_.back().end_part_id, range.second);
++    } else {
++      streaming_ranges_.push_back(StreamingRange{range.first, range.second, range.first});
++    }
++  }
++}
++
+ void PartsManager::set_streaming_limit(int64 limit) {
++  if (streaming_ranges_mode_) {
++    return;
++  }
+   streaming_limit_ = limit;
+   streaming_ready_size_ = 0;
+   if (streaming_limit_ == 0) {
+@@ -150,7 +211,7 @@ bool PartsManager::unchecked_ready() {
+ }
+ 
+ bool PartsManager::may_finish() {
+-  if (is_streaming_limit_reached()) {
++  if (!streaming_ranges_mode_ && is_streaming_limit_reached()) {
+     return true;
+   }
+   return ready();
+@@ -164,7 +225,7 @@ Status PartsManager::finish() {
+   if (ready()) {
+     return Status::OK();
+   }
+-  if (is_streaming_limit_reached()) {
++  if (!streaming_ranges_mode_ && is_streaming_limit_reached()) {
+     return Status::Error("FILE_DOWNLOAD_LIMIT");
+   }
+   return Status::Error("File transferring not finished");
+@@ -242,6 +303,14 @@ string PartsManager::get_bitmask() {
+ 
+ bool PartsManager::is_part_in_streaming_limit(int part_id) const {
+   CHECK(part_id < part_count_);
++  if (streaming_ranges_mode_) {
++    for (const auto &range : streaming_ranges_) {
++      if (part_id >= range.first_part_id && part_id < range.end_part_id) {
++        return true;
++      }
++    }
++    return false;
++  }
+   auto offset_begin = static_cast<int64>(part_id) * static_cast<int64>(get_part_size());
+   auto offset_end = offset_begin + static_cast<int64>(get_part(part_id).size);
+ 
+@@ -266,7 +335,7 @@ bool PartsManager::is_part_in_streaming_limit(int part_id) const {
+ }
+ 
+ bool PartsManager::is_streaming_limit_reached() {
+-  if (streaming_limit_ == 0) {
++  if (streaming_ranges_mode_ || streaming_limit_ == 0) {
+     return false;
+   }
+   update_first_not_ready_part();
+@@ -287,6 +356,27 @@ bool PartsManager::is_streaming_limit_reached() {
+ 
+ Result<Part> PartsManager::start_part() {
+   update_first_empty_part();
++  if (streaming_ranges_mode_) {
++    const auto range_count = streaming_ranges_.size();
++    for (size_t i = 0; i < range_count; ++i) {
++      const auto range_index = (streaming_ranges_next_ + i) % range_count;
++      auto &range = streaming_ranges_[range_index];
++      while (range.next_part_id < range.end_part_id &&
++             (range.next_part_id >= narrow_cast<int>(part_status_.size()) ||
++              part_status_[range.next_part_id] != PartStatus::Empty)) {
++        range.next_part_id++;
++      }
++      if (range.next_part_id >= range.end_part_id ||
++          range.next_part_id >= narrow_cast<int>(part_status_.size())) {
++        continue;
++      }
++      auto part_id = range.next_part_id++;
++      on_part_start(part_id);
++      streaming_ranges_next_ = range_count == 0 ? 0 : (range_index + 1) % range_count;
++      return get_part(part_id);
++    }
++    return get_empty_part();
++  }
+   auto part_id = first_streaming_empty_part_;
+   if (known_prefix_flag_ && part_id >= static_cast<int>(known_prefix_size_ / part_size_)) {
+     return Status::Error(-1, "Wait for prefix to be known");
+@@ -366,7 +456,7 @@ Status PartsManager::on_part_ok(int part_id, size_t part_size, size_t actual_siz
+     bitmask_.set(part_id);
+   }
+   ready_size_ += narrow_cast<int64>(actual_size);
+-  if (streaming_limit_ > 0 && is_part_in_streaming_limit(part_id)) {
++  if (!streaming_ranges_mode_ && streaming_limit_ > 0 && is_part_in_streaming_limit(part_id)) {
+     streaming_ready_size_ += narrow_cast<int64>(actual_size);
+   }
+ 
+@@ -417,6 +507,14 @@ void PartsManager::on_part_failed(int32 part_id) {
+   if (part_id < first_empty_part_) {
+     first_empty_part_ = part_id;
+   }
++  if (streaming_ranges_mode_) {
++    for (auto &range : streaming_ranges_) {
++      if (part_id >= range.first_part_id && part_id < range.end_part_id && part_id < range.next_part_id) {
++        range.next_part_id = part_id;
++      }
++    }
++    return;
++  }
+   if (streaming_offset_ == 0) {
+     first_streaming_empty_part_ = part_id;
+     return;
+@@ -437,6 +535,17 @@ int64 PartsManager::get_size_or_zero() const {
+ }
+ 
+ int64 PartsManager::get_estimated_extra() const {
++  if (streaming_ranges_mode_) {
++    int64 res = 0;
++    for (const auto &range : streaming_ranges_) {
++      for (int part_id = range.first_part_id; part_id < range.end_part_id; ++part_id) {
++        if (part_status_[part_id] != PartStatus::Ready) {
++          res += narrow_cast<int64>(get_part(part_id).size);
++        }
++      }
++    }
++    return res;
++  }
+   auto total_estimated_extra = get_expected_size() - get_ready_size();
+   if (streaming_limit_ != 0) {
+     int64 part_size = get_part_size();
+@@ -504,6 +613,9 @@ Status PartsManager::init_common(const std::vector<int> &ready_parts) {
+   pending_count_ = 0;
+   first_empty_part_ = 0;
+   first_not_ready_part_ = 0;
++  streaming_ranges_mode_ = false;
++  streaming_ranges_.clear();
++  streaming_ranges_next_ = 0;
+   part_status_ = vector<PartStatus>(part_count_);
+ 
+   for (auto i : ready_parts) {
+diff --git a/td/telegram/files/PartsManager.h b/td/telegram/files/PartsManager.h
+index d87049bde..801b144c4 100644
+--- a/td/telegram/files/PartsManager.h
++++ b/td/telegram/files/PartsManager.h
+@@ -12,6 +12,8 @@
+ #include "td/utils/Status.h"
+ #include "td/utils/StringBuilder.h"
+ 
++#include <utility>
++
+ namespace td {
+ 
+ struct Part {
+@@ -38,6 +40,11 @@ class PartsManager {
+   void set_checked_prefix_size(int64 size);
+   int32 set_streaming_offset(int64 offset, int64 limit);
+   void set_streaming_limit(int64 limit);
++  void set_streaming_ranges(const vector<std::pair<int64, int64>> &ranges);
++  bool is_streaming_ranges_mode() const {
++    return streaming_ranges_mode_;
++  }
++  bool is_part_in_streaming_limit(int32 part_id) const;
+ 
+   int64 get_checked_prefix_size() const;
+   int64 get_unchecked_ready_prefix_size();
+@@ -85,6 +92,14 @@ class PartsManager {
+   int64 streaming_limit_{0};
+   int first_streaming_empty_part_{0};
+   int first_streaming_not_ready_part_{0};
++  bool streaming_ranges_mode_{false};
++  struct StreamingRange {
++    int first_part_id{0};
++    int end_part_id{0};
++    int next_part_id{0};
++  };
++  vector<StreamingRange> streaming_ranges_;
++  size_t streaming_ranges_next_{0};
+   vector<PartStatus> part_status_;
+   Bitmask bitmask_;
+   bool use_part_count_limit_{false};
+@@ -105,8 +120,6 @@ class PartsManager {
+ 
+   bool is_streaming_limit_reached();
+ 
+-  bool is_part_in_streaming_limit(int part_id) const;
+-
+   friend StringBuilder &operator<<(StringBuilder &string_builder, const PartsManager &parts_manager);
+ };
+ 
+diff --git a/td/telegram/td_json_client.cpp b/td/telegram/td_json_client.cpp
+index e188dac31..224328168 100644
+--- a/td/telegram/td_json_client.cpp
++++ b/td/telegram/td_json_client.cpp
+@@ -71,6 +71,10 @@ void td_mithka_set_transfer_boost(int download_chunk_size, int download_parallel
+   td::set_mithka_transfer_boost(download_chunk_size, download_parallelism, upload_chunk_size, upload_parallelism);
+ }
+ 
++int td_mithka_supports_download_ranges() {
++  return 1;
++}
++
+ namespace {
+ 
+ static TD_THREAD_LOCAL td::string *mithka_last_error;
+diff --git a/td/telegram/td_json_client.h b/td/telegram/td_json_client.h
+index 177d0ace5..49cb6a5db 100644
+--- a/td/telegram/td_json_client.h
++++ b/td/telegram/td_json_client.h
+@@ -123,6 +123,11 @@ TDJSON_EXPORT const char *td_mithka_last_error();
+ TDJSON_EXPORT void td_mithka_set_transfer_boost(int download_chunk_size, int download_parallelism,
+                                                 int upload_chunk_size, int upload_parallelism);
+ 
++/**
++ * Returns non-zero if this library supports downloadFileRanges for concurrent range downloads.
++ */
++TDJSON_EXPORT int td_mithka_supports_download_ranges();
++
+ /**
+  * A type of callback function that will be called when a message is added to the internal TDLib log.
+  *
+diff --git a/tdclientjson_export_list b/tdclientjson_export_list
+index e98725f00..d281f5df5 100644
+--- a/tdclientjson_export_list
++++ b/tdclientjson_export_list
+@@ -13,6 +13,7 @@ _td_receive
+ _td_execute
+ _td_set_log_message_callback
+ _td_mithka_set_transfer_boost
++_td_mithka_supports_download_ranges
+ _td_mithka_export_session_string
+ _td_mithka_import_session_string
+ _td_mithka_last_error

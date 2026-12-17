@@ -19,6 +19,11 @@ feed patch reconciled with upstream before advancing this pin.
   ends. The pairs come from the ready-part bitmap. An empty vector carries
   no additional coverage information. Clients still check the completion
   flag and use the regular prefix fields when ranges are unavailable.
+* `downloadFileRanges` downloads several byte ranges of one file concurrently
+  from the same ready-part bitmap. Replacing the range set cancels only parts
+  outside all requested ranges, so separated audio/video tracks and seeks no
+  longer move a single file cursor. `td_mithka_supports_download_ranges`
+  reports that this API is available.
 
 To build the macOS universal library locally, put CMake, Ninja, gperf and
 PHP on PATH and run

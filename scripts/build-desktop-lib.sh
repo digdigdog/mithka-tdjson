@@ -137,7 +137,8 @@ verify_library() {
         td_mithka_export_session_string \
         td_mithka_import_session_string \
         td_mithka_last_error \
-        td_mithka_set_transfer_boost; do
+        td_mithka_set_transfer_boost \
+        td_mithka_supports_download_ranges; do
         grep " $symbol$" <<<"$symbols" >/dev/null
       done
       if ldd "$library" | grep -q 'not found'; then
@@ -165,7 +166,8 @@ verify_library() {
         _td_mithka_export_session_string \
         _td_mithka_import_session_string \
         _td_mithka_last_error \
-        _td_mithka_set_transfer_boost; do
+        _td_mithka_set_transfer_boost \
+        _td_mithka_supports_download_ranges; do
         grep " $symbol$" <<<"$symbols" >/dev/null
       done
       test "$(lipo -archs "$library" | tr ' ' '\n' | sort | tr '\n' ' ')" = \

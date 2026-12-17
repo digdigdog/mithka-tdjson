@@ -7,3 +7,4 @@ mithka-transfer-boost.patch
 mithka-news-feed.patch
 mithka-media-connection-keepalive.patch
 mithka-downloaded-ranges.patch
+mithka-download-ranges.patch

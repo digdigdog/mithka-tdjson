@@ -147,7 +147,8 @@ build_tdjson() {
     td_mithka_export_session_string \
     td_mithka_import_session_string \
     td_mithka_last_error \
-    td_mithka_set_transfer_boost; do
+    td_mithka_set_transfer_boost \
+    td_mithka_supports_download_ranges; do
     grep " $symbol$" <<<"$symbols" >/dev/null
   done
 
