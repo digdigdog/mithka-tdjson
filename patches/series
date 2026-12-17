@@ -5,3 +5,5 @@ mithka-session-backup.patch
 mithka-installed-cloud-themes.patch
 mithka-transfer-boost.patch
 mithka-news-feed.patch
+mithka-media-connection-keepalive.patch
+mithka-downloaded-ranges.patch

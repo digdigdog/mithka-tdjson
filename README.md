@@ -6,6 +6,28 @@ The main Mithka app repository contains the Flutter app and its Dart TDLib
 adapter. This repository exists only to keep large platform-specific TDLib
 binaries and native packaging notes out of the user-facing app checkout.
 
+## Streaming changes in this fork
+
+The default upstream revision is TDLib 1.8.71 at
+`d18edaa2992e9caf2968d44b5fb8bec52ebd1e66`. Later revisions need the news
+feed patch reconciled with upstream before advancing this pin.
+
+* Media sessions drain abandoned part replies across seeks. Non-media
+  sessions retain the upstream dropped-answer limit.
+* For partial files of known size, `localFile.mithka_downloaded_ranges`
+  contains sorted pairs of byte offsets, with inclusive starts and exclusive
+  ends. The pairs come from the ready-part bitmap. An empty vector carries
+  no additional coverage information. Clients still check the completion
+  flag and use the regular prefix fields when ranges are unavailable.
+
+To build the macOS universal library locally, put CMake, Ninja, gperf and
+PHP on PATH and run
+
+```sh
+TD_COMMIT=d18edaa2992e9caf2968d44b5fb8bec52ebd1e66 scripts/build-desktop-lib.sh macos dist/libtdjson.dylib
+scripts/package-desktop-lib.sh dist/libtdjson.dylib tdjson-macos-universal.zip dist
+```
+
 ## Release Assets
 
 Current app setup expects:
@@ -60,7 +82,7 @@ manual review. Session backup and transfer-boost patches are outside its scope.
 
 The proposal job has the model key and read-only repository access. A separate
 key-free job reapplies the complete series twice and generates/checks the schema
-and all eight patched translation units. Only then may a separate publication
+and the patched translation units. Only then may a separate publication
 job create or update the single `automation/tdlib-theme-patch` PR. Model output
 is source data, never shell commands. Failed/stale validation leaves the PR
 unchanged.
@@ -94,7 +116,7 @@ canonical master after the existing build gates. The existing HarmonyOS PR is
 independent of patch-drift repairs and must not be reused for unrelated fixes.
 
 .github/workflows/sync-upstream.yml runs daily, after relevant packaging changes,
-and on manual request. It resolves the current `tdlib/td` `master` commit, reads
+and on manual request. It resolves the pinned `tdlib/td` revision, reads
 the TDLib version from upstream, validates the ordered Mithka patch series, and
 publishes an immutable release tagged
 `tdlib-<version>-<sha12>-mithka-<patch-sha12>-build-<build-sha12>-v<schema>` only

@@ -17,7 +17,7 @@ on:
       upstream_ref:
         description: TDLib ref to build
         required: false
-        default: master
+        default: d18edaa2992e9caf2968d44b5fb8bec52ebd1e66
       validate_only:
         description: Run patch/schema/source validation without building or publishing artifacts
         type: boolean
@@ -61,7 +61,7 @@ jobs:
       - name: Resolve upstream commit
         id: resolve
         env:
-          UPSTREAM_REF: ${{ inputs.upstream_ref || 'master' }}
+          UPSTREAM_REF: ${{ inputs.upstream_ref || 'd18edaa2992e9caf2968d44b5fb8bec52ebd1e66' }}
         run: |
           upstream_sha="$(git ls-remote "$TD_REPO" "$UPSTREAM_REF" | awk 'NR == 1 { print $1 }')"
           if [ -z "$upstream_sha" ] && [[ "$UPSTREAM_REF" =~ ^[0-9a-f]{40}$ ]]; then
